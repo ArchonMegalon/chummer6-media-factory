@@ -57,7 +57,7 @@ class StarterArtifactRenderingTests(unittest.TestCase):
             "RequireUniqueArtifactRefs",
             "PayloadMatchesField",
             "TryParseScopeFromTextPayload",
-            "ContainsDelimitedScopeValue",
+            "LegacyMediaScope.ContainsDelimitedValue(payload,",
             "JsonDocument.Parse",
             "BuildScopedDeduplicationKey",
             'BuildHashSegment("locale", artifact.Locale)',

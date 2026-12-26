@@ -260,7 +260,7 @@ public sealed class ModeratedTestimonialRenderingService : IModeratedTestimonial
             return string.Equals(scopedValue, expected, StringComparison.Ordinal);
         }
 
-        return ContainsDelimitedScopeValue(payload, expected);
+        return LegacyMediaScope.ContainsDelimitedValue(payload, expected);
     }
 
     private async Task<MediaRenderJobStatus> WaitForTerminalStatusAsync(string jobId, CancellationToken cancellationToken)
@@ -604,46 +604,6 @@ public sealed class ModeratedTestimonialRenderingService : IModeratedTestimonial
         value = string.Empty;
         return false;
     }
-
-    private static bool ContainsDelimitedScopeValue(string payload, string expected)
-    {
-        ArgumentNullException.ThrowIfNull(payload);
-        ArgumentNullException.ThrowIfNull(expected);
-
-        var searchIndex = 0;
-        while (searchIndex < payload.Length)
-        {
-            var matchIndex = payload.IndexOf(expected, searchIndex, StringComparison.Ordinal);
-            if (matchIndex < 0)
-            {
-                return false;
-            }
-
-            var beforeIndex = matchIndex - 1;
-            var afterIndex = matchIndex + expected.Length;
-            if (IsScopeDelimiter(payload, beforeIndex) && IsScopeDelimiter(payload, afterIndex))
-            {
-                return true;
-            }
-
-            searchIndex = matchIndex + expected.Length;
-        }
-
-        return false;
-    }
-
-    private static bool IsScopeDelimiter(string payload, int index)
-    {
-        if (index < 0 || index >= payload.Length)
-        {
-            return true;
-        }
-
-        return !IsScopeTokenCharacter(payload[index]);
-    }
-
-    private static bool IsScopeTokenCharacter(char value) =>
-        char.IsLetterOrDigit(value) || value is '-' or '_' or '/' or '.' or ':';
 
     private static string TrimScopeValue(string? value) => value?.Trim() ?? string.Empty;
 

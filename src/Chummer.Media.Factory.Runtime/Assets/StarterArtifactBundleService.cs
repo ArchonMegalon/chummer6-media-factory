@@ -336,7 +336,7 @@ public sealed class StarterArtifactBundleService : IStarterArtifactBundleService
             return string.Equals(scopedValue, expectedValue, StringComparison.Ordinal);
         }
 
-        return ContainsDelimitedScopeValue(payload, expectedValue);
+        return LegacyMediaScope.ContainsDelimitedValue(payload, expectedValue);
     }
 
     private static JsonScopePayload ParseJsonScopePayload(string payload)
@@ -406,39 +406,6 @@ public sealed class StarterArtifactBundleService : IStarterArtifactBundleService
         value = string.Empty;
         return false;
     }
-
-    private static bool ContainsDelimitedScopeValue(string payload, string expectedValue)
-    {
-        ArgumentNullException.ThrowIfNull(payload);
-        ArgumentNullException.ThrowIfNull(expectedValue);
-
-        if (expectedValue.Length == 0)
-        {
-            return false;
-        }
-
-        for (var index = payload.IndexOf(expectedValue, StringComparison.Ordinal);
-             index >= 0;
-             index = payload.IndexOf(expectedValue, index + expectedValue.Length, StringComparison.Ordinal))
-        {
-            var beforeIndex = index - 1;
-            var afterIndex = index + expectedValue.Length;
-            var beforeOk = beforeIndex < 0 || IsScopeDelimiter(payload[beforeIndex]);
-            var afterOk = afterIndex >= payload.Length || IsScopeDelimiter(payload[afterIndex]);
-            if (beforeOk && afterOk)
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool IsScopeDelimiter(char value) =>
-        !IsScopeTokenCharacter(value);
-
-    private static bool IsScopeTokenCharacter(char value) =>
-        char.IsLetterOrDigit(value) || value is '-' or '_' or ':' or '/' or '.';
 
     private static string TrimScopeValue(string? value) =>
         value?.Trim() ?? string.Empty;

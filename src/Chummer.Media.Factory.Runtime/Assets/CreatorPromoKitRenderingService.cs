@@ -260,7 +260,7 @@ public sealed class CreatorPromoKitRenderingService : ICreatorPromoKitRenderingS
             return string.Equals(scopedApprovedManifestId, approvedManifestId, StringComparison.Ordinal);
         }
 
-        return ContainsDelimitedScopeValue(payload, approvedManifestId);
+        return LegacyMediaScope.ContainsDelimitedValue(payload, approvedManifestId);
     }
 
     private static bool PayloadMatchesRevisionId(string payload, string manifestRevisionId)
@@ -278,7 +278,7 @@ public sealed class CreatorPromoKitRenderingService : ICreatorPromoKitRenderingS
             return string.Equals(scopedRevisionId, manifestRevisionId, StringComparison.Ordinal);
         }
 
-        return ContainsDelimitedScopeValue(payload, manifestRevisionId);
+        return LegacyMediaScope.ContainsDelimitedValue(payload, manifestRevisionId);
     }
 
     private static JsonScopePayload ParseJsonScopePayload(string payload)
@@ -348,46 +348,6 @@ public sealed class CreatorPromoKitRenderingService : ICreatorPromoKitRenderingS
         value = string.Empty;
         return false;
     }
-
-    private static bool ContainsDelimitedScopeValue(string payload, string expected)
-    {
-        ArgumentNullException.ThrowIfNull(payload);
-        ArgumentNullException.ThrowIfNull(expected);
-
-        var searchIndex = 0;
-        while (searchIndex < payload.Length)
-        {
-            var matchIndex = payload.IndexOf(expected, searchIndex, StringComparison.Ordinal);
-            if (matchIndex < 0)
-            {
-                return false;
-            }
-
-            var beforeIndex = matchIndex - 1;
-            var afterIndex = matchIndex + expected.Length;
-            if (IsScopeDelimiter(payload, beforeIndex) && IsScopeDelimiter(payload, afterIndex))
-            {
-                return true;
-            }
-
-            searchIndex = matchIndex + expected.Length;
-        }
-
-        return false;
-    }
-
-    private static bool IsScopeDelimiter(string payload, int index)
-    {
-        if (index < 0 || index >= payload.Length)
-        {
-            return true;
-        }
-
-        return !IsScopeTokenCharacter(payload[index]);
-    }
-
-    private static bool IsScopeTokenCharacter(char value) =>
-        char.IsLetterOrDigit(value) || value is '-' or '_' or '/' or '.' or ':';
 
     private static string TrimScopeValue(string? value) => value?.Trim() ?? string.Empty;
 

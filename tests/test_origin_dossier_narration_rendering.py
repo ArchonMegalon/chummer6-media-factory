@@ -47,7 +47,7 @@ class OriginDossierNarrationRenderingTests(unittest.TestCase):
             "ParseJsonScopePayload",
             "JsonPayloadMissingScopeFields",
             "TryParseScopeFromTextPayload",
-            "ContainsDelimitedScopeValue",
+            "LegacyMediaScope.ContainsDelimitedValue(payload,",
             "BuildCompanionReadyRefs",
             "BuildCaptionRefReceipts",
             "BuildPreviewRefReceipts",
