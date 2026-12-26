@@ -287,6 +287,54 @@ catch (ArgumentException ex) when (ex.Message.Contains("approved explain packet 
 {
 }
 
+// Legacy text allows whole IDs, never a suffix of a different owner or
+// a prefix of a related packet. Reject before allocating any jobs or assets.
+var beforeLegacyScope = jobs.ExportBackup().EnqueueCount;
+var beforeLegacyAssets = assets.List().Count;
+foreach (var token in new[] { "other/", "sibling:", "é", "9", "_", "-", "." })
+{
+    foreach (var wrongPacket in new[] { token + request.ApprovedExplainPacketId, request.ApprovedExplainPacketId + token })
+    {
+        try
+        {
+            await explain.RenderAsync(request with
+            {
+                RenderingId = "build-explain-legacy-other-packet",
+                Artifacts =
+                [
+                    request.Artifacts[0] with { Payload = $"{wrongPacket} {request.ExplainPacketRevisionId}" },
+                    request.Artifacts[1],
+                    request.Artifacts[2],
+                    request.Artifacts[3]
+                ]
+            });
+            throw new InvalidOperationException("An embedded legacy packet ID was accepted.");
+        }
+        catch (ArgumentException ex) when (ex.Message.Contains("approved explain packet id", StringComparison.OrdinalIgnoreCase))
+        {
+        }
+    }
+}
+Assert(beforeLegacyScope == jobs.ExportBackup().EnqueueCount && beforeLegacyAssets == assets.List().Count,
+    "Scope rejection must precede all job and asset creation.");
+
+var legacyReceipt = await explain.RenderAsync(request with
+{
+    RenderingId = "build-explain-legacy-delimited",
+    Artifacts =
+    [
+        request.Artifacts[0] with
+        {
+            Payload = $"other/{request.ApprovedExplainPacketId} ({request.ApprovedExplainPacketId}), {request.ExplainPacketRevisionId}",
+            DeduplicationKey = "legacy-delimited-video"
+        },
+        request.Artifacts[1],
+        request.Artifacts[2],
+        request.Artifacts[3]
+    ]
+});
+Assert(legacyReceipt.Artifacts.Count == 4, "An exact packet ID after an embedded near miss should match.");
+
 try
 {
     await explain.RenderAsync(request with

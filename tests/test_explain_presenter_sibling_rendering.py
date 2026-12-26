@@ -58,7 +58,7 @@ class ExplainPresenterSiblingRenderingTests(unittest.TestCase):
             "ParseJsonScopePayload",
             "JsonPayloadMissingScopeFields",
             "TryParseScopeFromTextPayload",
-            "ContainsDelimitedScopeValue",
+            "LegacyMediaScope.ContainsDelimitedValue(payload,",
             "TryGetJsonStringProperty",
             "TrimScopeValue",
             "approvedExplanationPacketId",

@@ -285,7 +285,7 @@ public sealed class InstallAwareConciergeBundleService : IInstallAwareConciergeB
             return string.Equals(scopedInstallAwarePacketId, installAwarePacketId, StringComparison.Ordinal);
         }
 
-        return ContainsDelimitedScopeValue(payload, installAwarePacketId);
+        return LegacyMediaScope.ContainsDelimitedValue(payload, installAwarePacketId);
     }
 
     private static bool PayloadMatchesInstalledBuildReceiptId(string payload, string installedBuildReceiptId)
@@ -310,7 +310,7 @@ public sealed class InstallAwareConciergeBundleService : IInstallAwareConciergeB
             return string.Equals(scopedInstalledBuildReceiptId, installedBuildReceiptId, StringComparison.Ordinal);
         }
 
-        return ContainsDelimitedScopeValue(payload, installedBuildReceiptId);
+        return LegacyMediaScope.ContainsDelimitedValue(payload, installedBuildReceiptId);
     }
 
     private static bool PayloadMatchesArtifactIdentityId(string payload, string artifactIdentityId)
@@ -335,7 +335,7 @@ public sealed class InstallAwareConciergeBundleService : IInstallAwareConciergeB
             return string.Equals(scopedArtifactIdentityId, artifactIdentityId, StringComparison.Ordinal);
         }
 
-        return ContainsDelimitedScopeValue(payload, artifactIdentityId);
+        return LegacyMediaScope.ContainsDelimitedValue(payload, artifactIdentityId);
     }
 
     private static bool TryParseScopeFromJsonPayload(
@@ -416,46 +416,6 @@ public sealed class InstallAwareConciergeBundleService : IInstallAwareConciergeB
         value = string.Empty;
         return false;
     }
-
-    private static bool ContainsDelimitedScopeValue(string payload, string expected)
-    {
-        ArgumentNullException.ThrowIfNull(payload);
-        ArgumentNullException.ThrowIfNull(expected);
-
-        var searchIndex = 0;
-        while (searchIndex < payload.Length)
-        {
-            var matchIndex = payload.IndexOf(expected, searchIndex, StringComparison.Ordinal);
-            if (matchIndex < 0)
-            {
-                return false;
-            }
-
-            var beforeIndex = matchIndex - 1;
-            var afterIndex = matchIndex + expected.Length;
-            if (IsScopeDelimiter(payload, beforeIndex) && IsScopeDelimiter(payload, afterIndex))
-            {
-                return true;
-            }
-
-            searchIndex = matchIndex + expected.Length;
-        }
-
-        return false;
-    }
-
-    private static bool IsScopeDelimiter(string payload, int index)
-    {
-        if (index < 0 || index >= payload.Length)
-        {
-            return true;
-        }
-
-        return !IsScopeTokenCharacter(payload[index]);
-    }
-
-    private static bool IsScopeTokenCharacter(char value) =>
-        char.IsLetterOrDigit(value) || value is '-' or '_' or '/' or '.' or ':';
 
     private static IReadOnlyList<InstallAwareConciergeRoleReceiptGroup> BuildRoleReceiptGroups(
         IEnumerable<InstallAwareConciergeArtifactReceipt> receipts) =>

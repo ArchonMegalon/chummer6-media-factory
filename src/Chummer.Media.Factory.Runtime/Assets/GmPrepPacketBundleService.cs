@@ -344,7 +344,7 @@ public sealed class GmPrepPacketBundleService : IGmPrepPacketBundleService
             return string.Equals(scopedGovernedSourcePackId, governedSourcePackId, StringComparison.Ordinal);
         }
 
-        return ContainsDelimitedScopeValue(payload, governedSourcePackId);
+        return LegacyMediaScope.ContainsDelimitedValue(payload, governedSourcePackId);
     }
 
     private static bool PayloadMatchesSourcePackRevisionId(string payload, string sourcePackRevisionId)
@@ -362,7 +362,7 @@ public sealed class GmPrepPacketBundleService : IGmPrepPacketBundleService
             return string.Equals(scopedSourcePackRevisionId, sourcePackRevisionId, StringComparison.Ordinal);
         }
 
-        return ContainsDelimitedScopeValue(payload, sourcePackRevisionId);
+        return LegacyMediaScope.ContainsDelimitedValue(payload, sourcePackRevisionId);
     }
 
     private static bool PayloadMatchesPacketRef(string payload, string packetRef)
@@ -380,7 +380,7 @@ public sealed class GmPrepPacketBundleService : IGmPrepPacketBundleService
             return string.Equals(scopedPacketRef, packetRef, StringComparison.Ordinal);
         }
 
-        return ContainsDelimitedScopeValue(payload, packetRef);
+        return LegacyMediaScope.ContainsDelimitedValue(payload, packetRef);
     }
 
     private static bool PayloadMatchesSourceEntryId(string payload, string sourceEntryId)
@@ -398,7 +398,7 @@ public sealed class GmPrepPacketBundleService : IGmPrepPacketBundleService
             return string.Equals(scopedSourceEntryId, sourceEntryId, StringComparison.Ordinal);
         }
 
-        return ContainsDelimitedScopeValue(payload, sourceEntryId);
+        return LegacyMediaScope.ContainsDelimitedValue(payload, sourceEntryId);
     }
 
     private static JsonScopePayload ParseJsonScopePayload(string payload)
@@ -475,46 +475,6 @@ public sealed class GmPrepPacketBundleService : IGmPrepPacketBundleService
         value = string.Empty;
         return false;
     }
-
-    private static bool ContainsDelimitedScopeValue(string payload, string expected)
-    {
-        ArgumentNullException.ThrowIfNull(payload);
-        ArgumentNullException.ThrowIfNull(expected);
-
-        var searchIndex = 0;
-        while (searchIndex < payload.Length)
-        {
-            var matchIndex = payload.IndexOf(expected, searchIndex, StringComparison.Ordinal);
-            if (matchIndex < 0)
-            {
-                return false;
-            }
-
-            var beforeIndex = matchIndex - 1;
-            var afterIndex = matchIndex + expected.Length;
-            if (IsScopeDelimiter(payload, beforeIndex) && IsScopeDelimiter(payload, afterIndex))
-            {
-                return true;
-            }
-
-            searchIndex = matchIndex + expected.Length;
-        }
-
-        return false;
-    }
-
-    private static bool IsScopeDelimiter(string payload, int index)
-    {
-        if (index < 0 || index >= payload.Length)
-        {
-            return true;
-        }
-
-        return !IsScopeTokenCharacter(payload[index]);
-    }
-
-    private static bool IsScopeTokenCharacter(char value) =>
-        char.IsLetterOrDigit(value) || value is '-' or '_' or '/' or '.' or ':';
 
     private static string TrimScopeValue(string? value) => value?.Trim() ?? string.Empty;
 

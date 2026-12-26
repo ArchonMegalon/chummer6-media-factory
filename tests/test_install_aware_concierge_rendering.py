@@ -70,7 +70,7 @@ class InstallAwareConciergeRenderingTests(unittest.TestCase):
             "TryParseScopeFromJsonPayload",
             "parsedJsonPayload",
             "TryParseScopeFromTextPayload",
-            "ContainsDelimitedScopeValue",
+            "LegacyMediaScope.ContainsDelimitedValue(payload,",
             "JsonDocument.Parse",
             "MaxSiblingNotesPerArtifact",
             "status.State is MediaRenderJobState.Succeeded",
