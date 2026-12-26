@@ -1,8 +1,6 @@
 using Chummer.Media.Contracts;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json;
-using System.Text.RegularExpressions;
 
 namespace Chummer.Run.AI.Services.Assets;
 
@@ -246,22 +244,8 @@ public sealed class ModeratedTestimonialRenderingService : IModeratedTestimonial
         }
     }
 
-    private static bool PayloadMatchesScope(string payload, string propertyName, string expected)
-    {
-        var jsonScope = ParseJsonScopePayload(payload, propertyName);
-        if (jsonScope.IsJsonPayload)
-        {
-            return jsonScope.HasScopeField &&
-                   string.Equals(jsonScope.ScopeValue, expected, StringComparison.Ordinal);
-        }
-
-        if (TryParseScopeFromTextPayload(payload, propertyName, out var scopedValue))
-        {
-            return string.Equals(scopedValue, expected, StringComparison.Ordinal);
-        }
-
-        return LegacyMediaScope.ContainsDelimitedValue(payload, expected);
-    }
+    private static bool PayloadMatchesScope(string payload, string propertyName, string expected) =>
+        LegacyMediaScope.Matches(payload, expected, propertyName);
 
     private async Task<MediaRenderJobStatus> WaitForTerminalStatusAsync(string jobId, CancellationToken cancellationToken)
     {
@@ -538,88 +522,4 @@ public sealed class ModeratedTestimonialRenderingService : IModeratedTestimonial
             .OrderBy(static value => value, StringComparer.OrdinalIgnoreCase)
             .ThenBy(static value => value, StringComparer.Ordinal)
             .ToArray();
-
-    private static JsonScopePayload ParseJsonScopePayload(string payload, string propertyName)
-    {
-        try
-        {
-            using var document = JsonDocument.Parse(payload);
-            if (document.RootElement.ValueKind is not JsonValueKind.Object)
-            {
-                return JsonScopePayload.JsonPayloadMissingScopeField;
-            }
-
-            if (!TryGetJsonStringProperty(document.RootElement, propertyName, out var scopeValue))
-            {
-                return JsonScopePayload.JsonPayloadMissingScopeField;
-            }
-
-            return new JsonScopePayload(
-                IsJsonPayload: true,
-                HasScopeField: true,
-                ScopeValue: scopeValue);
-        }
-        catch (JsonException)
-        {
-            return JsonScopePayload.NotJson;
-        }
-    }
-
-    private static bool TryGetJsonStringProperty(JsonElement element, string propertyName, out string value)
-    {
-        if (element.TryGetProperty(propertyName, out var property)
-            && property.ValueKind is JsonValueKind.String)
-        {
-            value = TrimScopeValue(property.GetString());
-            return value.Length > 0;
-        }
-
-        foreach (var candidate in element.EnumerateObject())
-        {
-            if (string.Equals(candidate.Name, propertyName, StringComparison.OrdinalIgnoreCase)
-                && candidate.Value.ValueKind is JsonValueKind.String)
-            {
-                value = TrimScopeValue(candidate.Value.GetString());
-                return value.Length > 0;
-            }
-        }
-
-        value = string.Empty;
-        return false;
-    }
-
-    private static bool TryParseScopeFromTextPayload(string payload, string propertyName, out string value)
-    {
-        ArgumentNullException.ThrowIfNull(payload);
-        ArgumentNullException.ThrowIfNull(propertyName);
-
-        var pattern = $@"(?<![A-Za-z0-9_\-]){Regex.Escape(propertyName)}\s*[:=]\s*(?:""(?<value>[^""]+)""|'(?<value>[^']+)'|(?<value>[^\s,;|&]+))";
-        var match = Regex.Match(payload, pattern, RegexOptions.CultureInvariant);
-        if (match.Success)
-        {
-            value = TrimScopeValue(match.Groups["value"].Value);
-            return value.Length > 0;
-        }
-
-        value = string.Empty;
-        return false;
-    }
-
-    private static string TrimScopeValue(string? value) => value?.Trim() ?? string.Empty;
-
-    private readonly record struct JsonScopePayload(
-        bool IsJsonPayload,
-        bool HasScopeField,
-        string ScopeValue)
-    {
-        public static JsonScopePayload NotJson => new(
-            IsJsonPayload: false,
-            HasScopeField: false,
-            ScopeValue: string.Empty);
-
-        public static JsonScopePayload JsonPayloadMissingScopeField => new(
-            IsJsonPayload: true,
-            HasScopeField: false,
-            ScopeValue: string.Empty);
-    }
 }

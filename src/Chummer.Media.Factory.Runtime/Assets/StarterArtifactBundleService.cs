@@ -1,8 +1,6 @@
 using Chummer.Media.Contracts;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json;
-using System.Text.RegularExpressions;
 
 namespace Chummer.Run.AI.Services.Assets;
 
@@ -321,91 +319,8 @@ public sealed class StarterArtifactBundleService : IStarterArtifactBundleService
         }
     }
 
-    private static bool PayloadMatchesField(string payload, string propertyName, string expectedValue)
-    {
-        var jsonScope = ParseJsonScopePayload(payload);
-        if (jsonScope.IsJsonPayload)
-        {
-            return jsonScope.Scope.TryGetValue(propertyName, out var value) &&
-                   string.Equals(value, expectedValue, StringComparison.Ordinal);
-        }
-
-        string scopedValue;
-        if (TryParseScopeFromTextPayload(payload, propertyName, out scopedValue))
-        {
-            return string.Equals(scopedValue, expectedValue, StringComparison.Ordinal);
-        }
-
-        return LegacyMediaScope.ContainsDelimitedValue(payload, expectedValue);
-    }
-
-    private static JsonScopePayload ParseJsonScopePayload(string payload)
-    {
-        try
-        {
-            using var document = JsonDocument.Parse(payload);
-            if (document.RootElement.ValueKind is not JsonValueKind.Object)
-            {
-                return JsonScopePayload.JsonPayloadMissingScopeFields;
-            }
-
-            var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var propertyName in new[] { "approvedStarterSourcePackId", "sourcePackRevisionId", "starterLaneId", "locale" })
-            {
-                if (!TryGetJsonStringProperty(document.RootElement, propertyName, out var value))
-                {
-                    return JsonScopePayload.JsonPayloadMissingScopeFields;
-                }
-
-                values[propertyName] = value;
-            }
-
-            return new JsonScopePayload(true, values);
-        }
-        catch (JsonException)
-        {
-            return JsonScopePayload.NotJson;
-        }
-    }
-
-    private static bool TryGetJsonStringProperty(JsonElement element, string propertyName, out string value)
-    {
-        if (element.TryGetProperty(propertyName, out var property) && property.ValueKind is JsonValueKind.String)
-        {
-            value = TrimScopeValue(property.GetString());
-            return value.Length > 0;
-        }
-
-        foreach (var candidate in element.EnumerateObject())
-        {
-            if (string.Equals(candidate.Name, propertyName, StringComparison.OrdinalIgnoreCase) &&
-                candidate.Value.ValueKind is JsonValueKind.String)
-            {
-                value = TrimScopeValue(candidate.Value.GetString());
-                return value.Length > 0;
-            }
-        }
-
-        value = string.Empty;
-        return false;
-    }
-
-    private static bool TryParseScopeFromTextPayload(string payload, string propertyName, out string value)
-    {
-        ArgumentNullException.ThrowIfNull(payload);
-        ArgumentNullException.ThrowIfNull(propertyName);
-
-        var pattern = $@"(?<![A-Za-z0-9_\-]){Regex.Escape(propertyName)}\s*[:=]\s*(?:""(?<value>[^""]+)""|'(?<value>[^']+)'|(?<value>[^\s,;|&]+))";
-        var match = Regex.Match(payload, pattern, RegexOptions.CultureInvariant);
-        if (match.Success)
-        {
-            value = TrimScopeValue(match.Groups["value"].Value);
-            return value.Length > 0;
-        }
-
-        value = string.Empty;
-        return false;
-    }
+    private static bool PayloadMatchesField(string payload, string propertyName, string expectedValue) =>
+        LegacyMediaScope.Matches(payload, expectedValue, propertyName);
 
     private static string TrimScopeValue(string? value) =>
         value?.Trim() ?? string.Empty;
@@ -748,12 +663,4 @@ public sealed class StarterArtifactBundleService : IStarterArtifactBundleService
 
     private static DateTimeOffset MaxTimestamp(DateTimeOffset left, DateTimeOffset right) =>
         left >= right ? left : right;
-
-    private sealed record JsonScopePayload(bool IsJsonPayload, IReadOnlyDictionary<string, string> Scope)
-    {
-        public static JsonScopePayload NotJson { get; } = new(false, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
-
-        public static JsonScopePayload JsonPayloadMissingScopeFields { get; } =
-            new(true, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
-    }
 }

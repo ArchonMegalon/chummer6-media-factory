@@ -1,8 +1,6 @@
 using Chummer.Media.Contracts;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json;
-using System.Text.RegularExpressions;
 
 namespace Chummer.Run.AI.Services.Assets;
 
@@ -263,159 +261,14 @@ public sealed class InstallAwareConciergeBundleService : IInstallAwareConciergeB
         }
     }
 
-    private static bool PayloadMatchesInstallAwarePacketId(string payload, string installAwarePacketId)
-    {
-        if (TryParseScopeFromJsonPayload(
-            payload,
-            out var scopedInstallAwarePacketId,
-            out _,
-            out _,
-            out var parsedJsonPayload))
-        {
-            return string.Equals(scopedInstallAwarePacketId, installAwarePacketId, StringComparison.Ordinal);
-        }
+    private static bool PayloadMatchesInstallAwarePacketId(string payload, string installAwarePacketId) =>
+        LegacyMediaScope.Matches(payload, installAwarePacketId, "installAwarePacketId");
 
-        if (parsedJsonPayload)
-        {
-            return false;
-        }
+    private static bool PayloadMatchesInstalledBuildReceiptId(string payload, string installedBuildReceiptId) =>
+        LegacyMediaScope.Matches(payload, installedBuildReceiptId, "installedBuildReceiptId");
 
-        if (TryParseScopeFromTextPayload(payload, "installAwarePacketId", out scopedInstallAwarePacketId))
-        {
-            return string.Equals(scopedInstallAwarePacketId, installAwarePacketId, StringComparison.Ordinal);
-        }
-
-        return LegacyMediaScope.ContainsDelimitedValue(payload, installAwarePacketId);
-    }
-
-    private static bool PayloadMatchesInstalledBuildReceiptId(string payload, string installedBuildReceiptId)
-    {
-        if (TryParseScopeFromJsonPayload(
-            payload,
-            out _,
-            out var scopedInstalledBuildReceiptId,
-            out _,
-            out var parsedJsonPayload))
-        {
-            return string.Equals(scopedInstalledBuildReceiptId, installedBuildReceiptId, StringComparison.Ordinal);
-        }
-
-        if (parsedJsonPayload)
-        {
-            return false;
-        }
-
-        if (TryParseScopeFromTextPayload(payload, "installedBuildReceiptId", out scopedInstalledBuildReceiptId))
-        {
-            return string.Equals(scopedInstalledBuildReceiptId, installedBuildReceiptId, StringComparison.Ordinal);
-        }
-
-        return LegacyMediaScope.ContainsDelimitedValue(payload, installedBuildReceiptId);
-    }
-
-    private static bool PayloadMatchesArtifactIdentityId(string payload, string artifactIdentityId)
-    {
-        if (TryParseScopeFromJsonPayload(
-            payload,
-            out _,
-            out _,
-            out var scopedArtifactIdentityId,
-            out var parsedJsonPayload))
-        {
-            return string.Equals(scopedArtifactIdentityId, artifactIdentityId, StringComparison.Ordinal);
-        }
-
-        if (parsedJsonPayload)
-        {
-            return false;
-        }
-
-        if (TryParseScopeFromTextPayload(payload, "artifactIdentityId", out scopedArtifactIdentityId))
-        {
-            return string.Equals(scopedArtifactIdentityId, artifactIdentityId, StringComparison.Ordinal);
-        }
-
-        return LegacyMediaScope.ContainsDelimitedValue(payload, artifactIdentityId);
-    }
-
-    private static bool TryParseScopeFromJsonPayload(
-        string payload,
-        out string installAwarePacketId,
-        out string installedBuildReceiptId,
-        out string artifactIdentityId,
-        out bool parsedJsonPayload)
-    {
-        installAwarePacketId = string.Empty;
-        installedBuildReceiptId = string.Empty;
-        artifactIdentityId = string.Empty;
-        parsedJsonPayload = false;
-
-        try
-        {
-            using var document = JsonDocument.Parse(payload);
-            parsedJsonPayload = true;
-            if (document.RootElement.ValueKind is not JsonValueKind.Object)
-            {
-                return false;
-            }
-
-            if (!TryGetJsonStringProperty(document.RootElement, "installAwarePacketId", out installAwarePacketId) ||
-                !TryGetJsonStringProperty(document.RootElement, "installedBuildReceiptId", out installedBuildReceiptId) ||
-                !TryGetJsonStringProperty(document.RootElement, "artifactIdentityId", out artifactIdentityId))
-            {
-                return false;
-            }
-
-            return true;
-        }
-        catch (JsonException)
-        {
-            return false;
-        }
-    }
-
-    private static bool TryGetJsonStringProperty(JsonElement element, string propertyName, out string value)
-    {
-        if (element.TryGetProperty(propertyName, out var property) &&
-            property.ValueKind is JsonValueKind.String)
-        {
-            value = (property.GetString() ?? string.Empty).Trim();
-            return value.Length > 0;
-        }
-
-        foreach (var candidate in element.EnumerateObject())
-        {
-            if (string.Equals(candidate.Name, propertyName, StringComparison.OrdinalIgnoreCase) &&
-                candidate.Value.ValueKind is JsonValueKind.String)
-            {
-                value = (candidate.Value.GetString() ?? string.Empty).Trim();
-                return value.Length > 0;
-            }
-        }
-
-        value = string.Empty;
-        return false;
-    }
-
-    private static bool TryParseScopeFromTextPayload(
-        string payload,
-        string propertyName,
-        out string value)
-    {
-        ArgumentNullException.ThrowIfNull(payload);
-        ArgumentNullException.ThrowIfNull(propertyName);
-
-        var pattern = $@"(?<![A-Za-z0-9_\-]){Regex.Escape(propertyName)}\s*[:=]\s*(?:""(?<value>[^""]+)""|'(?<value>[^']+)'|(?<value>[^\s,;|&]+))";
-        var match = Regex.Match(payload, pattern, RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
-        if (match.Success)
-        {
-            value = match.Groups["value"].Value.Trim();
-            return value.Length > 0;
-        }
-
-        value = string.Empty;
-        return false;
-    }
+    private static bool PayloadMatchesArtifactIdentityId(string payload, string artifactIdentityId) =>
+        LegacyMediaScope.Matches(payload, artifactIdentityId, "artifactIdentityId");
 
     private static IReadOnlyList<InstallAwareConciergeRoleReceiptGroup> BuildRoleReceiptGroups(
         IEnumerable<InstallAwareConciergeArtifactReceipt> receipts) =>

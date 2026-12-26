@@ -317,6 +317,45 @@ catch (ArgumentException ex) when (ex.Message.Contains("approved manifest id", S
 {
 }
 
+var enqueuedBeforeInvalidScope = jobs.ExportBackup().EnqueueCount;
+var assetsBeforeInvalidScope = assets.List().Count;
+string[] invalidScopes =
+[
+    """{"approvedManifestId":"approved-creator-manifest-001","manifestRevisionId":"stale","manifestRevisionId":"creator-manifest-r7"}""",
+    """{"approvedManifestId":"approved-creator-manifest-001","manifestRevisionId":"creator-manifest-r7","manifestRevisionId":"stale"}""",
+    """{"approvedManifestId":"approved-creator-manifest-001","MANIFESTREVISIONID":"creator-manifest-r7","manifestRevisionId":"creator-manifest-r7"}""",
+    """{"approvedManifestId":"approved-creator-manifest-001","manifestRevisionId":null,"manifestRevisionId":"creator-manifest-r7"}""",
+    """{"approvedManifestId":"approved-creator-manifest-001","manifestRevisionId":"creator-manifest-r7","manifestRevisionId":"stale" """,
+    "approvedManifestId=approved-creator-manifest-001 manifestRevisionId=creator-manifest-r7 manifestRevisionId=stale",
+    "approvedManifestId=approved-creator-manifest-001 manifestRevisionId=stale manifestRevisionId=creator-manifest-r7",
+    "approvedManifestId=approved-creator-manifest-001 MANIFESTREVISIONID=stale note=creator-manifest-r7",
+    "approvedManifestId=approved-creator-manifest-001 manifestRevisionId='' note=creator-manifest-r7",
+    "approvedManifestId=approved-creator-manifest-001 manifestRevisionId='creator-manifest-r7'shadow"
+];
+for (var index = 0; index < invalidScopes.Length; index++)
+{
+    try
+    {
+        await promo.RenderAsync(request with
+        {
+            RenderingId = $"creator-promo-invalid-scope-{index}",
+            Artifacts =
+            [
+                request.Artifacts[0] with { Payload = invalidScopes[index] },
+                request.Artifacts[1],
+                request.Artifacts[2]
+            ]
+        });
+        throw new InvalidOperationException($"Ambiguous or malformed scope {index} was accepted.");
+    }
+    catch (ArgumentException ex) when (ex.ParamName == nameof(CreatorPromoKitRenderRequest.Artifacts)
+        && ex.Message.Contains("scoped to", StringComparison.Ordinal))
+    {
+    }
+}
+Assert(jobs.ExportBackup().EnqueueCount == enqueuedBeforeInvalidScope && assets.List().Count == assetsBeforeInvalidScope,
+    "Invalid scope must fail before reserving work or storing media.");
+
 var textFallback = await promo.RenderAsync(request with
 {
     RenderingId = "creator-promo-non-json-scope-fallback",
