@@ -46,3 +46,11 @@ git/
 /.artifacts/
 /scripts/ai/logs/
 /*.log
+
+# Local automation scratch files at repository root
+/LOG.txt
+/status_report.txt
+/implementation_file.py
+/implementation_file.txt
+/new_target_file
+/TASK_LOCAL_TELEMETRY.generated.json
