@@ -8,6 +8,29 @@ var narration = new OriginDossierNarrationRenderingService(jobs);
 var requestFiles = new OriginDossierNarrationRequestFileService(narration);
 
 var request = CreateBaseRequest();
+foreach (var payload in new[]
+{
+    """{"packet_id":"approved-origin-packet-001","originRevisionId":"origin-revision-9","packet_revision_id":"old"}""",
+    """{"packet_id":"approved-origin-packet-001","packet_revision_id":"old","originRevisionId":"origin-revision-9"}""",
+    "packet_id=approved-origin-packet-001 originRevisionId=origin-revision-9 packet_revision_id=old",
+    "packet_id=approved-origin-packet-001 packet_revision_id=old originRevisionId=origin-revision-9"
+})
+{
+    try
+    {
+        await narration.RenderAsync(request with
+        {
+            Artifacts = [request.Artifacts[0], request.Artifacts[1] with { Payload = payload }]
+        });
+        throw new InvalidOperationException("Conflicting aliases for the Origin revision were accepted.");
+    }
+    catch (ArgumentException ex) when (ex.Message.Contains("origin revision id", StringComparison.OrdinalIgnoreCase))
+    {
+    }
+}
+Assert(jobs.ExportBackup().EnqueueCount == 0 && assets.List().Count == 0,
+    "Neither sibling may be reserved when the second artifact has conflicting scope aliases.");
+
 var receipt = await narration.RenderAsync(request);
 
 Assert(receipt.Artifacts.Count == 2, "Origin dossier narration rendering should receipt each requested sibling.");

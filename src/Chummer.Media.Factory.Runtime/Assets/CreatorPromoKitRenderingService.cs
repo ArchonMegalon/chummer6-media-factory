@@ -1,8 +1,6 @@
 using Chummer.Media.Contracts;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json;
-using System.Text.RegularExpressions;
 
 namespace Chummer.Run.AI.Services.Assets;
 
@@ -245,130 +243,11 @@ public sealed class CreatorPromoKitRenderingService : ICreatorPromoKitRenderingS
         }
     }
 
-    private static bool PayloadMatchesApprovedManifestId(string payload, string approvedManifestId)
-    {
-        var jsonScope = ParseJsonScopePayload(payload);
-        if (jsonScope.IsJsonPayload)
-        {
-            return jsonScope.HasScopeFields &&
-                   string.Equals(jsonScope.ApprovedManifestId, approvedManifestId, StringComparison.Ordinal);
-        }
+    private static bool PayloadMatchesApprovedManifestId(string payload, string approvedManifestId) =>
+        LegacyMediaScope.Matches(payload, approvedManifestId, "approvedManifestId");
 
-        string scopedApprovedManifestId;
-        if (TryParseScopeFromTextPayload(payload, "approvedManifestId", out scopedApprovedManifestId))
-        {
-            return string.Equals(scopedApprovedManifestId, approvedManifestId, StringComparison.Ordinal);
-        }
-
-        return LegacyMediaScope.ContainsDelimitedValue(payload, approvedManifestId);
-    }
-
-    private static bool PayloadMatchesRevisionId(string payload, string manifestRevisionId)
-    {
-        var jsonScope = ParseJsonScopePayload(payload);
-        if (jsonScope.IsJsonPayload)
-        {
-            return jsonScope.HasScopeFields &&
-                   string.Equals(jsonScope.ManifestRevisionId, manifestRevisionId, StringComparison.Ordinal);
-        }
-
-        string scopedRevisionId;
-        if (TryParseScopeFromTextPayload(payload, "manifestRevisionId", out scopedRevisionId))
-        {
-            return string.Equals(scopedRevisionId, manifestRevisionId, StringComparison.Ordinal);
-        }
-
-        return LegacyMediaScope.ContainsDelimitedValue(payload, manifestRevisionId);
-    }
-
-    private static JsonScopePayload ParseJsonScopePayload(string payload)
-    {
-        try
-        {
-            using var document = JsonDocument.Parse(payload);
-            if (document.RootElement.ValueKind is not JsonValueKind.Object)
-            {
-                return JsonScopePayload.JsonPayloadMissingScopeFields;
-            }
-
-            if (!TryGetJsonStringProperty(document.RootElement, "approvedManifestId", out var approvedManifestId) ||
-                !TryGetJsonStringProperty(document.RootElement, "manifestRevisionId", out var manifestRevisionId))
-            {
-                return JsonScopePayload.JsonPayloadMissingScopeFields;
-            }
-
-            return new JsonScopePayload(
-                IsJsonPayload: true,
-                HasScopeFields: true,
-                ApprovedManifestId: approvedManifestId,
-                ManifestRevisionId: manifestRevisionId);
-        }
-        catch (JsonException)
-        {
-            return JsonScopePayload.NotJson;
-        }
-    }
-
-    private static bool TryGetJsonStringProperty(JsonElement element, string propertyName, out string value)
-    {
-        if (element.TryGetProperty(propertyName, out var property) &&
-            property.ValueKind is JsonValueKind.String)
-        {
-            value = TrimScopeValue(property.GetString());
-            return value.Length > 0;
-        }
-
-        foreach (var candidate in element.EnumerateObject())
-        {
-            if (string.Equals(candidate.Name, propertyName, StringComparison.OrdinalIgnoreCase) &&
-                candidate.Value.ValueKind is JsonValueKind.String)
-            {
-                value = TrimScopeValue(candidate.Value.GetString());
-                return value.Length > 0;
-            }
-        }
-
-        value = string.Empty;
-        return false;
-    }
-
-    private static bool TryParseScopeFromTextPayload(string payload, string propertyName, out string value)
-    {
-        ArgumentNullException.ThrowIfNull(payload);
-        ArgumentNullException.ThrowIfNull(propertyName);
-
-        var pattern = $@"(?<![A-Za-z0-9_\-]){Regex.Escape(propertyName)}\s*[:=]\s*(?:""(?<value>[^""]+)""|'(?<value>[^']+)'|(?<value>[^\s,;|&]+))";
-        var match = Regex.Match(payload, pattern, RegexOptions.CultureInvariant);
-        if (match.Success)
-        {
-            value = TrimScopeValue(match.Groups["value"].Value);
-            return value.Length > 0;
-        }
-
-        value = string.Empty;
-        return false;
-    }
-
-    private static string TrimScopeValue(string? value) => value?.Trim() ?? string.Empty;
-
-    private readonly record struct JsonScopePayload(
-        bool IsJsonPayload,
-        bool HasScopeFields,
-        string ApprovedManifestId,
-        string ManifestRevisionId)
-    {
-        public static JsonScopePayload NotJson => new(
-            IsJsonPayload: false,
-            HasScopeFields: false,
-            ApprovedManifestId: string.Empty,
-            ManifestRevisionId: string.Empty);
-
-        public static JsonScopePayload JsonPayloadMissingScopeFields => new(
-            IsJsonPayload: true,
-            HasScopeFields: false,
-            ApprovedManifestId: string.Empty,
-            ManifestRevisionId: string.Empty);
-    }
+    private static bool PayloadMatchesRevisionId(string payload, string manifestRevisionId) =>
+        LegacyMediaScope.Matches(payload, manifestRevisionId, "manifestRevisionId");
 
     private static IReadOnlyList<CreatorPromoKitRoleReceiptGroup> BuildRoleReceiptGroups(
         IEnumerable<CreatorPromoKitArtifactReceipt> receipts) =>

@@ -1,8 +1,6 @@
 using Chummer.Media.Contracts;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json;
-using System.Text.RegularExpressions;
 
 namespace Chummer.Run.AI.Services.Assets;
 
@@ -246,161 +244,14 @@ public sealed class ExplainPresenterSiblingRenderingService : IExplainPresenterS
         }
     }
 
-    private static bool PayloadMatchesApprovedPacketId(string payload, string approvedExplanationPacketId)
-    {
-        var jsonScope = ParseJsonScopePayload(payload);
-        if (jsonScope.IsJsonPayload)
-        {
-            return jsonScope.HasScopeFields &&
-                   string.Equals(jsonScope.ApprovedExplanationPacketId, approvedExplanationPacketId, StringComparison.Ordinal);
-        }
+    private static bool PayloadMatchesApprovedPacketId(string payload, string approvedExplanationPacketId) =>
+        LegacyMediaScope.Matches(payload, approvedExplanationPacketId, ["approvedExplanationPacketId", "packet_id", "packetId"]);
 
-        string scopedPacketId;
-        if (TryParseScopeFromTextPayload(payload, ["approvedExplanationPacketId", "packet_id", "packetId"], out scopedPacketId))
-        {
-            return string.Equals(scopedPacketId, approvedExplanationPacketId, StringComparison.Ordinal);
-        }
+    private static bool PayloadMatchesRevisionId(string payload, string explanationPacketRevisionId) =>
+        LegacyMediaScope.Matches(payload, explanationPacketRevisionId, ["explanationPacketRevisionId", "packetRevisionId", "packet_revision_id"]);
 
-        return LegacyMediaScope.ContainsDelimitedValue(payload, approvedExplanationPacketId);
-    }
-
-    private static bool PayloadMatchesRevisionId(string payload, string explanationPacketRevisionId)
-    {
-        var jsonScope = ParseJsonScopePayload(payload);
-        if (jsonScope.IsJsonPayload)
-        {
-            return jsonScope.HasScopeFields &&
-                   string.Equals(jsonScope.ExplanationPacketRevisionId, explanationPacketRevisionId, StringComparison.Ordinal);
-        }
-
-        string scopedRevisionId;
-        if (TryParseScopeFromTextPayload(payload, ["explanationPacketRevisionId", "packetRevisionId", "packet_revision_id"], out scopedRevisionId))
-        {
-            return string.Equals(scopedRevisionId, explanationPacketRevisionId, StringComparison.Ordinal);
-        }
-
-        return LegacyMediaScope.ContainsDelimitedValue(payload, explanationPacketRevisionId);
-    }
-
-    private static bool PayloadMatchesGroundingScopeRef(string payload, string groundingScopeRef)
-    {
-        var jsonScope = ParseJsonScopePayload(payload);
-        if (jsonScope.IsJsonPayload)
-        {
-            return jsonScope.HasScopeFields &&
-                   string.Equals(jsonScope.GroundingScopeRef, groundingScopeRef, StringComparison.Ordinal);
-        }
-
-        string scopedGroundingScope;
-        if (TryParseScopeFromTextPayload(payload, ["groundingScopeRef", "grounding_scope_ref", "value_ref", "valueRef"], out scopedGroundingScope))
-        {
-            return string.Equals(scopedGroundingScope, groundingScopeRef, StringComparison.Ordinal);
-        }
-
-        return LegacyMediaScope.ContainsDelimitedValue(payload, groundingScopeRef);
-    }
-
-    private static JsonScopePayload ParseJsonScopePayload(string payload)
-    {
-        try
-        {
-            using var document = JsonDocument.Parse(payload);
-            if (document.RootElement.ValueKind is not JsonValueKind.Object)
-            {
-                return JsonScopePayload.JsonPayloadMissingScopeFields;
-            }
-
-            if (!TryGetJsonStringProperty(document.RootElement, ["approvedExplanationPacketId", "packet_id", "packetId"], out var approvedExplanationPacketId) ||
-                !TryGetJsonStringProperty(document.RootElement, ["explanationPacketRevisionId", "packetRevisionId", "packet_revision_id"], out var explanationPacketRevisionId) ||
-                !TryGetJsonStringProperty(document.RootElement, ["groundingScopeRef", "grounding_scope_ref", "value_ref", "valueRef"], out var groundingScopeRef))
-            {
-                return JsonScopePayload.JsonPayloadMissingScopeFields;
-            }
-
-            return new JsonScopePayload(
-                IsJsonPayload: true,
-                HasScopeFields: true,
-                ApprovedExplanationPacketId: approvedExplanationPacketId,
-                ExplanationPacketRevisionId: explanationPacketRevisionId,
-                GroundingScopeRef: groundingScopeRef);
-        }
-        catch (JsonException)
-        {
-            return JsonScopePayload.NotJson;
-        }
-    }
-
-    private static bool TryGetJsonStringProperty(JsonElement element, IReadOnlyList<string> propertyNames, out string value)
-    {
-        foreach (var propertyName in propertyNames)
-        {
-            if (element.TryGetProperty(propertyName, out var property) && property.ValueKind is JsonValueKind.String)
-            {
-                value = TrimScopeValue(property.GetString());
-                return value.Length > 0;
-            }
-        }
-
-        foreach (var candidate in element.EnumerateObject())
-        {
-            foreach (var propertyName in propertyNames)
-            {
-                if (string.Equals(candidate.Name, propertyName, StringComparison.OrdinalIgnoreCase) &&
-                    candidate.Value.ValueKind is JsonValueKind.String)
-                {
-                    value = TrimScopeValue(candidate.Value.GetString());
-                    return value.Length > 0;
-                }
-            }
-        }
-
-        value = string.Empty;
-        return false;
-    }
-
-    private static bool TryParseScopeFromTextPayload(string payload, IReadOnlyList<string> propertyNames, out string value)
-    {
-        ArgumentNullException.ThrowIfNull(payload);
-        ArgumentNullException.ThrowIfNull(propertyNames);
-
-        foreach (var propertyName in propertyNames)
-        {
-            var pattern = $@"(?<![A-Za-z0-9_\-]){Regex.Escape(propertyName)}\s*[:=]\s*(?:""(?<value>[^""]+)""|'(?<value>[^']+)'|(?<value>[^\s,;|&]+))";
-            var match = Regex.Match(payload, pattern, RegexOptions.CultureInvariant);
-            if (match.Success)
-            {
-                value = TrimScopeValue(match.Groups["value"].Value);
-                return value.Length > 0;
-            }
-        }
-
-        value = string.Empty;
-        return false;
-    }
-
-    private static string TrimScopeValue(string? value) => value?.Trim() ?? string.Empty;
-
-    private readonly record struct JsonScopePayload(
-        bool IsJsonPayload,
-        bool HasScopeFields,
-        string ApprovedExplanationPacketId,
-        string ExplanationPacketRevisionId,
-        string GroundingScopeRef)
-    {
-        public static JsonScopePayload NotJson => new(
-            IsJsonPayload: false,
-            HasScopeFields: false,
-            ApprovedExplanationPacketId: string.Empty,
-            ExplanationPacketRevisionId: string.Empty,
-            GroundingScopeRef: string.Empty);
-
-        public static JsonScopePayload JsonPayloadMissingScopeFields => new(
-            IsJsonPayload: true,
-            HasScopeFields: false,
-            ApprovedExplanationPacketId: string.Empty,
-            ExplanationPacketRevisionId: string.Empty,
-            GroundingScopeRef: string.Empty);
-    }
+    private static bool PayloadMatchesGroundingScopeRef(string payload, string groundingScopeRef) =>
+        LegacyMediaScope.Matches(payload, groundingScopeRef, ["groundingScopeRef", "grounding_scope_ref", "value_ref", "valueRef"]);
 
     private static IReadOnlyList<ExplainPresenterSiblingRoleReceiptGroup> BuildRoleReceiptGroups(
         IEnumerable<ExplainPresenterSiblingArtifactReceipt> receipts) =>
