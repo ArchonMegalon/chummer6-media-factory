@@ -630,6 +630,12 @@ public sealed class AssetLifecycleService : IAssetLifecycleService
         return ComputeHash(input);
     }
 
+    // A lifecycle transition can change the storage tier. Recompute the
+    // location for that tier so recovery cannot bind an unrelated asset.
+    internal static bool HasExpectedLocation(AssetLifecycleBackupAsset asset) =>
+        asset.Url == BuildSignedAssetUrl(asset.AssetId, asset.Version) &&
+        asset.StorageKey == BuildStorageKey(asset.StorageClass, asset.Category, asset.AssetId, asset.Version);
+
     private static string BuildSignedAssetUrl(string assetId, string version)
     {
         var signature = ComputeHash($"{assetId}:{version}")[..16];
