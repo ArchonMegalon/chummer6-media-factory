@@ -86,4 +86,5 @@ public sealed record MediaRenderJobBackupRow(
     string? Error,
     MediaRenderJobState State,
     string? OwnerId = null,
+    // Null means unknown. False only records evidence at export time, not authority to redispatch.
     bool? DispatchStarted = null);

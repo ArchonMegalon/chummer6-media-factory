@@ -6,6 +6,7 @@ using Chummer.Run.Contracts.Observability;
 internal static class RestoreReconciliationRegression
 {
     private const string RecoveryRequired = "media-render-asset-recovery-required";
+    private const string CompletionRecoveryRequired = "media-render-completion-recovery-required";
     private static readonly TimeSpan Ttl = TimeSpan.FromMinutes(10);
 
     public static async Task RunAsync()
@@ -15,8 +16,11 @@ internal static class RestoreReconciliationRegression
         await MissingAssetRequiresRecoveryAsync();
         await PersistentRetentionAndReleaseAsync();
         await UncertaintySurvivesAgeAndRestoreAsync();
+        await UnfinishedCompletionRecoveryAsync();
+        await CompletionRecoveryRejectsMismatchesAsync();
+        await CompletionRecoveryPreservesLifecycleAsync();
         await OldExpiryCannotEvictReplacementAsync();
-        Console.WriteLine("restore reconciliation regressions ok (6 groups; synthetic assets and clock only)");
+        Console.WriteLine("restore reconciliation regressions ok (9 groups; synthetic assets and clock only)");
     }
 
     private static async Task ValidAssetAndRepeatedRestoreAsync()
@@ -194,6 +198,198 @@ internal static class RestoreReconciliationRegression
                 "Asset age/expiry and restore must not clear an unresolved dispatch fence or restart restored intake.");
             await ExpectConflictAsync(() => lane.Jobs.EnqueueAsync(Request() with { Payload = "different" }));
         }
+    }
+
+    private static async Task UnfinishedCompletionRecoveryAsync()
+    {
+        foreach (var state in new[] { MediaRenderJobState.Queued, MediaRenderJobState.Running })
+        foreach (var dispatch in new bool?[] { false, null, true })
+        {
+            var clock = new Clock();
+            var original = new Lane(clock);
+            var first = await SucceedAsync(original);
+            var completion = Backup(original);
+            // A stale pre-dispatch snapshot is compatible with a later real completion.
+            // Its false flag must never be treated as permission to dispatch again.
+            var snapshot = Unfinished(completion, state, dispatch);
+            if (dispatch is null)
+            {
+                var legacy = JsonSerializer.SerializeToNode(snapshot)!;
+                legacy["Jobs"]!["Jobs"]![0]!.AsObject().Remove("DispatchStarted");
+                snapshot = legacy.Deserialize<MediaFactoryRuntimeBackupPackage>()!;
+            }
+            var lane = Restore(snapshot, clock);
+            for (var round = 0; round < 3; round++)
+            {
+                var status = lane.Jobs.Get(first.JobId)!;
+                var replay = await lane.Jobs.EnqueueAsync(Request());
+                Check(status.State == state && status.Error == CompletionRecoveryRequired &&
+                    status.AssetUrl is null && replay.JobId == first.JobId && replay.State == state &&
+                    lane.Jobs.List().Single().Error == CompletionRecoveryRequired &&
+                    lane.Jobs.GetMediaPipelineProjection().Idempotency.TrackedKeys == 1,
+                    "Restored unfinished rows must expose recovery need and freeze the original reservation.");
+                await ExpectConflictAsync(() => lane.Jobs.EnqueueAsync(Request() with { Payload = "different" }));
+                var exported = Backup(lane);
+                Check(exported.Jobs.Jobs.Single().DispatchStarted == dispatch &&
+                    exported.Jobs.Jobs.Single().CompletedAtUtc is null && lane.Store.Dispatches == 0,
+                    "False, missing and true evidence must round-trip distinctly without completion or dispatch.");
+                lane = Restore(exported, clock);
+            }
+
+            ExpectRecoveryRejected(lane, () => lane.Jobs.ReconcileRestoredCompletion(first.JobId, Request().OwnerId, snapshot));
+            ExpectRecoveryRejected(lane, () => lane.Jobs.ReconcileRestoredCompletion(first.JobId, Request().OwnerId, completion));
+            lane.Assets.RestoreBackup(completion.Assets);
+            clock.Advance(TimeSpan.FromMinutes(2));
+            // Reads and enqueue cannot use a matching asset alone as completion authority.
+            Check(lane.Jobs.Get(first.JobId)!.State == state &&
+                (await lane.Jobs.EnqueueAsync(Request())).State == state && lane.Store.Dispatches == 0,
+                "Only explicit completion reconciliation may resolve an unfinished snapshot.");
+            var before = lane.Jobs.ExportBackup();
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                var recovered = lane.Jobs.ReconcileRestoredCompletion(first.JobId, Request().OwnerId, completion);
+                var exported = lane.Jobs.ExportBackup();
+                Check(recovered.State == MediaRenderJobState.Succeeded && recovered.Error is null &&
+                    recovered.JobId == first.JobId && recovered.AssetId == first.AssetId && recovered.AssetUrl == first.AssetUrl &&
+                    recovered.CompletedAtUtc == first.CompletedAtUtc && recovered.StartedAtUtc == first.StartedAtUtc &&
+                    exported.Jobs.Single().DispatchStarted == true && exported.EnqueueCount == before.EnqueueCount &&
+                    exported.DedupeReuseCount == before.DedupeReuseCount &&
+                    lane.Jobs.GetMediaPipelineProjection().Idempotency.TrackedKeys == 1 && lane.Store.Dispatches == 0,
+                    "Repeated explicit recovery must accept only original completion, without accounting or key changes.");
+                Check(lane.Assets.Inspect(first.AssetId!)!.ExpiresAtUtc == first.CreatedAtUtc + Ttl,
+                    "Completion reconciliation must preserve the original expiry deadline.");
+                lane = Restore(Backup(lane), clock);
+            }
+            Check((await lane.Jobs.EnqueueAsync(Request())).JobId == first.JobId && lane.Store.Dispatches == 0,
+                "A reconciled completion must retain ordinary same-job deduplication.");
+            clock.Advance(Ttl);
+            var expired = lane.Jobs.ReconcileRestoredCompletion(first.JobId, Request().OwnerId, completion);
+            Check(expired.State == MediaRenderJobState.Expired && expired.AssetUrl is null && lane.Store.Dispatches == 0 &&
+                lane.Jobs.GetMediaPipelineProjection().Idempotency.TrackedKeys == 0,
+                "Repeated recovery cannot resurrect an asset beyond its original expiry.");
+        }
+    }
+
+    private static async Task CompletionRecoveryRejectsMismatchesAsync()
+    {
+        var clock = new Clock();
+        var original = new Lane(clock);
+        var first = await SucceedAsync(original);
+        var completion = Backup(original);
+        ExpectRecoveryRejected(original, () => original.Jobs.ReconcileRestoredCompletion(first.JobId, Request().OwnerId, completion));
+        var lane = Restore(Unfinished(completion, MediaRenderJobState.Running, false), clock);
+        lane.Assets.RestoreBackup(completion.Assets);
+        ExpectRecoveryRejected(lane, () => lane.Jobs.ReconcileRestoredCompletion(first.JobId, "SYNTHETIC-OWNER", completion));
+        ExpectRecoveryRejected(lane, () => lane.Jobs.ReconcileRestoredCompletion(first.JobId, null, completion));
+        ExpectRecoveryRejected(lane, () => lane.Jobs.ReconcileRestoredCompletion(first.JobId.ToUpperInvariant(), Request().OwnerId, completion));
+        var finished = completion.Jobs.Jobs.Single();
+        foreach (var mismatch in new[]
+        {
+            finished with { OwnerId = "SYNTHETIC-OWNER" },
+            finished with { JobId = "another-job" },
+            finished with { DeduplicationKey = "another-key" },
+            finished with { Payload = "different" },
+            finished with { Category = "different" },
+            finished with { Source = "different" },
+            finished with { Policy = finished.Policy with { CacheTtl = Ttl + Ttl } },
+            finished with { JobType = MediaRenderJobType.DocumentPdf },
+            finished with { CreatedAtUtc = finished.CreatedAtUtc.AddTicks(-1) },
+            finished with { StartedAtUtc = null },
+            finished with { CompletedAtUtc = null },
+            finished with { State = MediaRenderJobState.Running },
+            finished with { DispatchStarted = false },
+            finished with { AssetId = "another-asset" }
+        })
+        {
+            var proof = completion with { Jobs = completion.Jobs with { Jobs = new[] { mismatch } } };
+            ExpectRecoveryRejected(lane, () => lane.Jobs.ReconcileRestoredCompletion(first.JobId, Request().OwnerId, proof));
+        }
+        var wrongContract = completion with { ContractFamily = "unsupported" };
+        ExpectRecoveryRejected(lane, () => lane.Jobs.ReconcileRestoredCompletion(first.JobId, Request().OwnerId, wrongContract));
+        var asset = completion.Assets.Assets.Single();
+        var wrongContent = completion with { Assets = completion.Assets with { Assets = new[] { asset with { Content = "different" } } } };
+        ExpectRecoveryRejected(lane, () => lane.Jobs.ReconcileRestoredCompletion(first.JobId, Request().OwnerId, wrongContent));
+        foreach (var mismatch in new[]
+        {
+            asset with { Content = "different" },
+            asset with { AssetId = "replacement-asset" },
+            asset with { CreatedAtUtc = asset.CreatedAtUtc.AddMinutes(1) },
+            asset with { Version = "replacement-version" },
+            asset with { Policy = asset.Policy with { CacheTtl = Ttl + Ttl } },
+            asset with { Url = "" },
+            asset with { Url = "/asset-store/unrelated" },
+            asset with { StorageKey = asset.StorageKey + "-unrelated" },
+            asset with { StorageKey = "" }
+        })
+        {
+            lane.Assets.RestoreBackup(completion.Assets with { Assets = new[] { mismatch } });
+            ExpectRecoveryRejected(lane, () => lane.Jobs.ReconcileRestoredCompletion(first.JobId, Request().OwnerId, completion));
+        }
+        lane.Assets.RestoreBackup(completion.Assets);
+        var knownAssetSnapshot = Unfinished(completion, MediaRenderJobState.Running, true);
+        lane.Jobs.RestoreBackup(knownAssetSnapshot.Jobs with
+        {
+            Jobs = knownAssetSnapshot.Jobs.Jobs.Select(job => job with { AssetId = "another-original-asset" }).ToArray()
+        });
+        ExpectRecoveryRejected(lane, () => lane.Jobs.ReconcileRestoredCompletion(first.JobId, Request().OwnerId, completion));
+        Check(lane.Store.Dispatches == 0, "Rejected recovery must never dispatch.");
+    }
+
+    private static async Task CompletionRecoveryPreservesLifecycleAsync()
+    {
+        foreach (var lifecycle in new[] { "pending", "approve", "reject", "pin", "persist", "expired" })
+        {
+            var clock = new Clock();
+            var original = new Lane(clock);
+            var request = Request() with { RequiresApproval = true, PersistOnApproval = true };
+            var first = await SucceedAsync(original, request);
+            var completion = Backup(original);
+            var lane = Restore(Unfinished(completion, MediaRenderJobState.Running, null), clock);
+            lane.Assets.RestoreBackup(completion.Assets);
+            if (lifecycle == "approve") await lane.Assets.ApplyLifecycleAsync(first.AssetId!, new(ApprovalState: AssetApprovalState.Approved));
+            if (lifecycle == "reject") await lane.Assets.ApplyLifecycleAsync(first.AssetId!, new(ApprovalState: AssetApprovalState.Rejected));
+            if (lifecycle == "pin") await lane.Assets.ApplyLifecycleAsync(first.AssetId!, new(Pin: true, ApprovalState: AssetApprovalState.Approved));
+            if (lifecycle == "persist") await lane.Assets.ApplyLifecycleAsync(first.AssetId!, new(Persist: true, ApprovalState: AssetApprovalState.Approved));
+            if (lifecycle is "approve" or "pin" or "persist" or "expired") clock.Advance(TimeSpan.FromDays(2));
+            var current = lane.Assets.Inspect(first.AssetId!)!;
+            var assetsBefore = JsonSerializer.Serialize(lane.Assets.ExportBackup());
+            var recovered = lane.Jobs.ReconcileRestoredCompletion(first.JobId, request.OwnerId, completion);
+            Check(recovered.State == (lifecycle == "expired" ? MediaRenderJobState.Expired : MediaRenderJobState.Succeeded) &&
+                recovered.ApprovalState == current.ApprovalState && recovered.RetentionState == current.RetentionState &&
+                recovered.StorageClass == current.StorageClass && recovered.CompletedAtUtc == first.CompletedAtUtc &&
+                JsonSerializer.Serialize(lane.Assets.ExportBackup()) == assetsBefore && lane.Store.Dispatches == 0,
+                "Recovery must preserve current approval, persistence, rejection, pinning and original expiry without asset writes.");
+            var again = lane.Jobs.ReconcileRestoredCompletion(first.JobId, request.OwnerId, completion);
+            Check(again == recovered && lane.Store.Dispatches == 0, "Lifecycle-aware completion recovery must be idempotent.");
+        }
+    }
+
+    private static MediaFactoryRuntimeBackupPackage Unfinished(MediaFactoryRuntimeBackupPackage completion,
+        MediaRenderJobState state, bool? dispatch) => completion with
+    {
+        Assets = completion.Assets with { Assets = Array.Empty<AssetLifecycleBackupAsset>() },
+        Jobs = completion.Jobs with
+        {
+            Jobs = completion.Jobs.Jobs.Select(job => job with
+            {
+                State = state, DispatchStarted = dispatch, AssetId = null, Error = null, CompletedAtUtc = null,
+                StartedAtUtc = state == MediaRenderJobState.Queued ? null : job.StartedAtUtc
+            }).ToArray()
+        }
+    };
+
+    private static void ExpectRecoveryRejected(Lane lane, Action recover)
+    {
+        var before = JsonSerializer.Serialize(Backup(lane));
+        var dispatches = lane.Store.Dispatches;
+        try { recover(); }
+        catch (InvalidOperationException)
+        {
+            Check(JsonSerializer.Serialize(Backup(lane)) == before && lane.Store.Dispatches == dispatches,
+                "Invalid completion authority must leave all backup state and reservations unchanged.");
+            return;
+        }
+        throw new InvalidOperationException("Mismatched or incomplete recovery authority must be rejected.");
     }
 
     private static async Task OldExpiryCannotEvictReplacementAsync()

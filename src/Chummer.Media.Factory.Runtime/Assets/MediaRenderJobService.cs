@@ -18,6 +18,8 @@ public interface IMediaRenderJobService
     PipelineProjection GetMediaPipelineProjection();
     MediaRenderJobBackupPackage ExportBackup();
     void RestoreBackup(MediaRenderJobBackupPackage backup);
+    MediaRenderJobStatus ReconcileRestoredCompletion(string jobId, string? ownerId,
+        MediaFactoryRuntimeBackupPackage authoritativeCompletion);
 }
 
 /// <summary>
@@ -31,6 +33,7 @@ public sealed class MediaRenderJobService : IMediaRenderJobService
     // distinguishes asset recovery from an uncertain provider failure; neither may
     // redispatch. Only recovering the original asset can clear this failure.
     private const string AssetRecoveryRequired = "media-render-asset-recovery-required";
+    private const string CompletionRecoveryRequired = "media-render-completion-recovery-required";
 
     private sealed class MediaRenderJobRow
     {
@@ -39,7 +42,8 @@ public sealed class MediaRenderJobService : IMediaRenderJobService
         public required string DeduplicationKey { get; init; }
         public string? OwnerId { get; init; }
         public required string RequestFingerprint { get; init; }
-        public bool DispatchStarted { get; set; }
+        public bool? DispatchStarted { get; set; } = false;
+        public bool Restored { get; init; }
         public required string Category { get; init; }
         public required string Payload { get; init; }
         public required string Source { get; init; }
@@ -253,10 +257,12 @@ public sealed class MediaRenderJobService : IMediaRenderJobService
                     DeduplicationKey = job.DeduplicationKey,
                     OwnerId = NormalizeOwner(job.OwnerId),
                     RequestFingerprint = BuildRequestFingerprint(job.JobType, job.Category, job.Payload, job.Source, job.Policy),
-                    // A legacy failed row cannot prove that no dispatch happened.
+                    // Preserve absent, false and true evidence. Even explicit false in
+                    // an unfinished snapshot cannot rule out dispatch after its export.
                     DispatchStarted = job.State == MediaRenderJobState.Succeeded ||
-                        (job.State == MediaRenderJobState.Failed && job.Error == AssetRecoveryRequired) ||
-                        (job.DispatchStarted ?? job.State != MediaRenderJobState.Queued),
+                        (job.State == MediaRenderJobState.Failed && job.Error == AssetRecoveryRequired)
+                        ? true : job.DispatchStarted,
+                    Restored = true,
                     Category = job.Category,
                     Payload = job.Payload,
                     Source = job.Source,
@@ -265,12 +271,15 @@ public sealed class MediaRenderJobService : IMediaRenderJobService
                     StartedAtUtc = job.StartedAtUtc,
                     CompletedAtUtc = job.CompletedAtUtc,
                     AssetId = job.AssetId,
-                    Error = job.Error,
+                    // Keep any recorded failure detail; otherwise expose the frozen
+                    // intake through the existing status error without inventing a state.
+                    Error = (job.State is MediaRenderJobState.Queued or MediaRenderJobState.Running) &&
+                        string.IsNullOrWhiteSpace(job.Error) ? CompletionRecoveryRequired : job.Error,
                     State = job.State
                 };
                 restoredJobs.Add(restored.JobId, restored);
                 if (restored.State != MediaRenderJobState.Expired &&
-                    (restored.State != MediaRenderJobState.Failed || restored.DispatchStarted))
+                    (restored.State != MediaRenderJobState.Failed || restored.DispatchStarted != false))
                 {
                     if (!restoredReservations.TryAdd(BuildReservationKey(restored.OwnerId, restored.DeduplicationKey), restored))
                     {
@@ -305,6 +314,89 @@ public sealed class MediaRenderJobService : IMediaRenderJobService
 
             Interlocked.Exchange(ref _enqueueCount, backup.EnqueueCount);
             Interlocked.Exchange(ref _dedupeReuseCount, backup.DedupeReuseCount);
+        }
+    }
+
+    /// <summary>
+    /// Recovery-operator seam, with the same trusted-backup boundary as RestoreBackup.
+    /// Supply an independently recovered authoritative completion backup, never a
+    /// caller-authored success assertion. Restore its original asset through the asset
+    /// recovery lane first. This only reconciles metadata; it never authorizes dispatch.
+    /// </summary>
+    public MediaRenderJobStatus ReconcileRestoredCompletion(string jobId, string? ownerId,
+        MediaFactoryRuntimeBackupPackage authoritativeCompletion)
+    {
+        ArgumentNullException.ThrowIfNull(authoritativeCompletion);
+        if (authoritativeCompletion.ContractFamily != MediaFactoryRuntimeBackup.ContractFamily ||
+            authoritativeCompletion.Jobs.ContractFamily != MediaFactoryRuntimeBackup.ContractFamily ||
+            authoritativeCompletion.Assets.ContractFamily != MediaFactoryRuntimeBackup.ContractFamily)
+        {
+            throw new InvalidOperationException("Unsupported completion backup contract family.");
+        }
+
+        lock (_sync)
+        {
+            if (!_jobs.TryGetValue(jobId, out var row) || !row.Restored ||
+                !string.Equals(row.JobId, jobId, StringComparison.Ordinal) ||
+                !string.Equals(row.OwnerId, ownerId, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("Completion recovery requires the exact restored job and owner.");
+            }
+
+            var completed = authoritativeCompletion.Jobs.Jobs.SingleOrDefault(job =>
+                string.Equals(job.JobId, row.JobId, StringComparison.Ordinal));
+            if (completed is null || completed.State != MediaRenderJobState.Succeeded ||
+                completed.DispatchStarted is false || completed.Error is not null || completed.CompletedAtUtc is null ||
+                completed.StartedAtUtc is null || completed.StartedAtUtc < completed.CreatedAtUtc ||
+                completed.CompletedAtUtc < completed.StartedAtUtc ||
+                !string.Equals(completed.OwnerId, row.OwnerId, StringComparison.Ordinal) ||
+                !string.Equals(completed.DeduplicationKey, row.DeduplicationKey, StringComparison.Ordinal) ||
+                completed.CreatedAtUtc != row.CreatedAtUtc ||
+                (row.StartedAtUtc is not null && completed.StartedAtUtc != row.StartedAtUtc) ||
+                BuildRequestFingerprint(completed.JobType, completed.Category, completed.Payload,
+                    completed.Source, completed.Policy) != row.RequestFingerprint ||
+                string.IsNullOrWhiteSpace(completed.AssetId) ||
+                (row.AssetId is not null && row.AssetId != completed.AssetId))
+            {
+                throw new InvalidOperationException("Completion backup does not match the reserved render request.");
+            }
+
+            var unfinished = row.State is MediaRenderJobState.Queued or MediaRenderJobState.Running;
+            var sameCompletion = row.AssetId == completed.AssetId && row.CompletedAtUtc == completed.CompletedAtUtc &&
+                (row.State is MediaRenderJobState.Succeeded or MediaRenderJobState.Expired ||
+                    (row.State == MediaRenderJobState.Failed && row.Error == AssetRecoveryRequired));
+            if (unfinished ? !OwnsReservation(row) : !sameCompletion)
+            {
+                throw new InvalidOperationException("The restored job is not awaiting this completion.");
+            }
+
+            var original = authoritativeCompletion.Assets.Assets.SingleOrDefault(asset => asset.AssetId == completed.AssetId);
+            var recovered = _assetLifecycle.ExportBackup().Assets.SingleOrDefault(asset => asset.AssetId == completed.AssetId);
+            if (original is null || recovered is null ||
+                original.Category != row.Category.Trim() || original.Source != row.Source.Trim() ||
+                original.Content != row.Payload || original.Policy != row.Policy ||
+                recovered.Category != original.Category || recovered.Source != original.Source ||
+                recovered.Content != original.Content || recovered.Policy != original.Policy ||
+                recovered.CreatedAtUtc != original.CreatedAtUtc || recovered.Version != original.Version ||
+                recovered.CacheKey != original.CacheKey ||
+                !AssetLifecycleService.HasExpectedLocation(original) || !AssetLifecycleService.HasExpectedLocation(recovered))
+            {
+                throw new InvalidOperationException("Completion recovery requires the matching original asset to be restored.");
+            }
+
+            if (unfinished)
+            {
+                row.StartedAtUtc = completed.StartedAtUtc;
+                row.CompletedAtUtc = completed.CompletedAtUtc;
+                row.AssetId = completed.AssetId;
+                row.DispatchStarted = true;
+                row.State = completed.State;
+                row.Error = null;
+            }
+
+            // Current asset lifecycle and original expiry remain authoritative. Do not
+            // restore stale lifecycle metadata or reset any accounting/reservation here.
+            return ToStatus(row);
         }
     }
 
@@ -363,7 +455,7 @@ public sealed class MediaRenderJobService : IMediaRenderJobService
                 row.State = MediaRenderJobState.Failed;
                 row.CompletedAtUtc = _timeProvider.GetUtcNow();
                 EnqueueDeadLetter(row.JobId, exception.Message, row.RequestFingerprint);
-                if (!row.DispatchStarted)
+                if (row.DispatchStarted == false)
                 {
                     ReleaseReservation(row);
                 }
@@ -382,7 +474,7 @@ public sealed class MediaRenderJobService : IMediaRenderJobService
 
         ReconcileAsset(existing);
         if (existing.State == MediaRenderJobState.Expired ||
-            (existing.State == MediaRenderJobState.Failed && !existing.DispatchStarted))
+            (existing.State == MediaRenderJobState.Failed && existing.DispatchStarted == false))
         {
             ReleaseReservation(existing);
             row = null!;
