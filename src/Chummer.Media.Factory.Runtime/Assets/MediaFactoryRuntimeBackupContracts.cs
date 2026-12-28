@@ -87,4 +87,19 @@ public sealed record MediaRenderJobBackupRow(
     MediaRenderJobState State,
     string? OwnerId = null,
     // Null means unknown. False only records evidence at export time, not authority to redispatch.
-    bool? DispatchStarted = null);
+    bool? DispatchStarted = null,
+    MediaRenderJobUnknownOutcomeClosure? UnknownOutcomeClosure = null);
+
+/// <summary>
+/// Operator closure of local waiting, not provider completion or billing evidence.
+/// At closure the render outcome is unknown and a charge is possible. Original job
+/// evidence stays on the backup row; this receipt survives later completion recovery.
+/// </summary>
+public sealed record MediaRenderJobUnknownOutcomeClosure(
+    string JobId,
+    string? OwnerId,
+    string DeduplicationKey,
+    string RequestFingerprint,
+    string OperatorReference,
+    string Reason,
+    DateTimeOffset ClosedAtUtc);

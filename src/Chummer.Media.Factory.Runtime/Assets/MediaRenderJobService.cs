@@ -20,6 +20,8 @@ public interface IMediaRenderJobService
     void RestoreBackup(MediaRenderJobBackupPackage backup);
     MediaRenderJobStatus ReconcileRestoredCompletion(string jobId, string? ownerId,
         MediaFactoryRuntimeBackupPackage authoritativeCompletion);
+    MediaRenderJobStatus CloseRestoredUnknownOutcome(string jobId, string? ownerId,
+        string operatorReference, string reason);
 }
 
 /// <summary>
@@ -34,6 +36,7 @@ public sealed class MediaRenderJobService : IMediaRenderJobService
     // redispatch. Only recovering the original asset can clear this failure.
     private const string AssetRecoveryRequired = "media-render-asset-recovery-required";
     private const string CompletionRecoveryRequired = "media-render-completion-recovery-required";
+    private const string LocallyClosedUnknownOutcome = "media-render-locally-closed-outcome-and-billing-unknown";
 
     private sealed class MediaRenderJobRow
     {
@@ -44,6 +47,7 @@ public sealed class MediaRenderJobService : IMediaRenderJobService
         public required string RequestFingerprint { get; init; }
         public bool? DispatchStarted { get; set; } = false;
         public bool Restored { get; init; }
+        public MediaRenderJobUnknownOutcomeClosure? UnknownOutcomeClosure { get; set; }
         public required string Category { get; init; }
         public required string Payload { get; init; }
         public required string Source { get; init; }
@@ -158,7 +162,7 @@ public sealed class MediaRenderJobService : IMediaRenderJobService
             foreach (var row in _jobs.Values)
             {
                 ReconcileAsset(row);
-                switch (row.State)
+                switch (VisibleState(row))
                 {
                     case MediaRenderJobState.Queued:
                         queued++;
@@ -228,7 +232,8 @@ public sealed class MediaRenderJobService : IMediaRenderJobService
                         Error: row.Error,
                         State: row.State,
                         OwnerId: row.OwnerId,
-                        DispatchStarted: row.DispatchStarted))
+                        DispatchStarted: row.DispatchStarted,
+                        UnknownOutcomeClosure: row.UnknownOutcomeClosure))
                     .ToArray(),
                 EnqueueCount: _enqueueCount,
                 DedupeReuseCount: _dedupeReuseCount,
@@ -263,6 +268,7 @@ public sealed class MediaRenderJobService : IMediaRenderJobService
                         (job.State == MediaRenderJobState.Failed && job.Error == AssetRecoveryRequired)
                         ? true : job.DispatchStarted,
                     Restored = true,
+                    UnknownOutcomeClosure = job.UnknownOutcomeClosure,
                     Category = job.Category,
                     Payload = job.Payload,
                     Source = job.Source,
@@ -277,6 +283,13 @@ public sealed class MediaRenderJobService : IMediaRenderJobService
                         string.IsNullOrWhiteSpace(job.Error) ? CompletionRecoveryRequired : job.Error,
                     State = job.State
                 };
+                if (restored.UnknownOutcomeClosure is { } closure &&
+                    (closure.JobId != restored.JobId || closure.OwnerId != restored.OwnerId ||
+                     closure.DeduplicationKey != restored.DeduplicationKey || closure.RequestFingerprint != restored.RequestFingerprint ||
+                     closure.ClosedAtUtc == default || !ValidClosureDetails(closure.OperatorReference, closure.Reason)))
+                {
+                    throw new InvalidOperationException("The local closure receipt does not match the restored job.");
+                }
                 restoredJobs.Add(restored.JobId, restored);
                 if (restored.State != MediaRenderJobState.Expired &&
                     (restored.State != MediaRenderJobState.Failed || restored.DispatchStarted != false))
@@ -314,6 +327,49 @@ public sealed class MediaRenderJobService : IMediaRenderJobService
 
             Interlocked.Exchange(ref _enqueueCount, backup.EnqueueCount);
             Interlocked.Exchange(ref _dedupeReuseCount, backup.DedupeReuseCount);
+        }
+    }
+
+    /// <summary>
+    /// Trusted recovery-operator seam, like RestoreBackup. Close local waiting only;
+    /// provider outcome and billing remain unknown, including a possible charge.
+    /// The host must authorize the operator and bind the audit reference. No request
+    /// evidence, reservation, asset, completion timestamp or accounting is changed.
+    /// </summary>
+    public MediaRenderJobStatus CloseRestoredUnknownOutcome(string jobId, string? ownerId,
+        string operatorReference, string reason)
+    {
+        if (!ValidClosureDetails(operatorReference, reason))
+        {
+            throw new InvalidOperationException("Local closure requires a bounded operator reference and reason.");
+        }
+
+        lock (_sync)
+        {
+            if (!_jobs.TryGetValue(jobId, out var row) || !row.Restored ||
+                !string.Equals(row.JobId, jobId, StringComparison.Ordinal) ||
+                !string.Equals(row.OwnerId, ownerId, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("Local closure requires the exact restored job and owner.");
+            }
+
+            if (row.UnknownOutcomeClosure is { } closure)
+            {
+                if (closure.OperatorReference != operatorReference || closure.Reason != reason)
+                {
+                    throw new InvalidOperationException("The original local closure receipt cannot be replaced.");
+                }
+                return ToStatus(row);
+            }
+
+            if (row.State is not (MediaRenderJobState.Queued or MediaRenderJobState.Running) || !OwnsReservation(row))
+            {
+                throw new InvalidOperationException("Only a reserved restored unfinished job can be closed locally.");
+            }
+
+            row.UnknownOutcomeClosure = new(row.JobId, row.OwnerId, row.DeduplicationKey,
+                row.RequestFingerprint, operatorReference, reason, _timeProvider.GetUtcNow());
+            return ToStatus(row);
         }
     }
 
@@ -624,6 +680,19 @@ public sealed class MediaRenderJobService : IMediaRenderJobService
             AllowPersistentPinning: request.AllowPersistentPinning);
     }
 
+    private static bool ValidClosureDetails(string operatorReference, string reason) =>
+        !string.IsNullOrWhiteSpace(operatorReference) && operatorReference.Length <= 128 &&
+        !string.IsNullOrWhiteSpace(reason) && reason.Length <= 512;
+
+    // Keep the original unfinished state in backups. A failed state with
+    // DispatchStarted=false would release the reservation on the next restore.
+    private static bool IsLocallyClosed(MediaRenderJobRow row) =>
+        row.UnknownOutcomeClosure is not null &&
+        row.State is MediaRenderJobState.Queued or MediaRenderJobState.Running;
+
+    private static MediaRenderJobState VisibleState(MediaRenderJobRow row) =>
+        IsLocallyClosed(row) ? MediaRenderJobState.Failed : row.State;
+
     private MediaRenderJobStatus ToStatus(MediaRenderJobRow row)
     {
         lock (_sync)
@@ -632,14 +701,14 @@ public sealed class MediaRenderJobService : IMediaRenderJobService
             return new MediaRenderJobStatus(
                 JobId: row.JobId,
                 JobType: row.JobType,
-                State: row.State,
+                State: VisibleState(row),
                 CreatedAtUtc: row.CreatedAtUtc,
                 StartedAtUtc: row.StartedAtUtc,
                 CompletedAtUtc: row.CompletedAtUtc,
                 AssetId: row.AssetId,
                 AssetUrl: row.State == MediaRenderJobState.Succeeded ? asset?.Url : null,
                 CacheTtl: row.Policy.CacheTtl,
-                Error: row.Error,
+                Error: IsLocallyClosed(row) ? LocallyClosedUnknownOutcome : row.Error,
                 ApprovalState: asset?.ApprovalState,
                 RetentionState: asset?.RetentionState,
                 StorageClass: asset?.StorageClass);

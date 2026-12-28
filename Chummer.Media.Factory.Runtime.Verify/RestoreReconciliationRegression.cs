@@ -7,6 +7,7 @@ internal static class RestoreReconciliationRegression
 {
     private const string RecoveryRequired = "media-render-asset-recovery-required";
     private const string CompletionRecoveryRequired = "media-render-completion-recovery-required";
+    private const string LocallyClosedUnknownOutcome = "media-render-locally-closed-outcome-and-billing-unknown";
     private static readonly TimeSpan Ttl = TimeSpan.FromMinutes(10);
 
     public static async Task RunAsync()
@@ -17,10 +18,12 @@ internal static class RestoreReconciliationRegression
         await PersistentRetentionAndReleaseAsync();
         await UncertaintySurvivesAgeAndRestoreAsync();
         await UnfinishedCompletionRecoveryAsync();
+        await UnknownOutcomeClosureSurvivesRestoresAsync();
+        await UnknownOutcomeClosureRejectsMismatchesAsync();
         await CompletionRecoveryRejectsMismatchesAsync();
         await CompletionRecoveryPreservesLifecycleAsync();
         await OldExpiryCannotEvictReplacementAsync();
-        Console.WriteLine("restore reconciliation regressions ok (9 groups; synthetic assets and clock only)");
+        Console.WriteLine("restore reconciliation regressions ok (11 groups; synthetic assets and clock only)");
     }
 
     private static async Task ValidAssetAndRepeatedRestoreAsync()
@@ -216,6 +219,7 @@ internal static class RestoreReconciliationRegression
             {
                 var legacy = JsonSerializer.SerializeToNode(snapshot)!;
                 legacy["Jobs"]!["Jobs"]![0]!.AsObject().Remove("DispatchStarted");
+                legacy["Jobs"]!["Jobs"]![0]!.AsObject().Remove("UnknownOutcomeClosure");
                 snapshot = legacy.Deserialize<MediaFactoryRuntimeBackupPackage>()!;
             }
             var lane = Restore(snapshot, clock);
@@ -270,6 +274,106 @@ internal static class RestoreReconciliationRegression
         }
     }
 
+    private static async Task UnknownOutcomeClosureSurvivesRestoresAsync()
+    {
+        foreach (var state in new[] { MediaRenderJobState.Queued, MediaRenderJobState.Running })
+        foreach (var dispatch in new bool?[] { false, null, true })
+        {
+            var clock = new Clock();
+            // Model a charge outside the snapshot: later storage completed once,
+            // even though the only recovered job evidence may say dispatch=false.
+            var syntheticCharges = 0;
+            Action charge = () => syntheticCharges++;
+            var original = new Lane(clock, charge);
+            var first = await SucceedAsync(original);
+            var completion = Backup(original);
+            var lane = Restore(Unfinished(completion, state, dispatch), clock, charge);
+            var evidence = lane.Jobs.ExportBackup().Jobs.Single();
+            var assetsBefore = JsonSerializer.Serialize(lane.Assets.ExportBackup());
+            var closed = lane.Jobs.CloseRestoredUnknownOutcome(first.JobId, Request().OwnerId,
+                "synthetic-operator/case-1", "Completion evidence unavailable; possible charge remains unresolved.");
+            var receipt = lane.Jobs.ExportBackup().Jobs.Single().UnknownOutcomeClosure;
+            Check(closed.State == MediaRenderJobState.Failed && closed.Error == LocallyClosedUnknownOutcome &&
+                closed.CompletedAtUtc is null && closed.AssetId is null && closed.AssetUrl is null &&
+                receipt is not null && receipt.ClosedAtUtc == clock.GetUtcNow(),
+                "Local closure must be explicit, auditable and separate from any provider or billing outcome.");
+
+            // Two serial restorations of the closure, including JSON round trips.
+            for (var round = 0; round < 2; round++)
+            {
+                clock.Advance(TimeSpan.FromDays(2));
+                lane = Restore(Backup(lane), clock, charge);
+                var beforeRepeat = JsonSerializer.Serialize(Backup(lane));
+                var repeated = lane.Jobs.CloseRestoredUnknownOutcome(first.JobId, Request().OwnerId,
+                    "synthetic-operator/case-1", "Completion evidence unavailable; possible charge remains unresolved.");
+                Check(repeated == closed && JsonSerializer.Serialize(Backup(lane)) == beforeRepeat,
+                    "Repeating local closure must retain the original audit receipt and all accounting.");
+                var replay = await lane.Jobs.EnqueueAsync(Request());
+                var row = lane.Jobs.ExportBackup().Jobs.Single();
+                var projection = lane.Jobs.GetMediaPipelineProjection();
+                Check(replay == closed && lane.Jobs.Get(first.JobId) == closed && lane.Jobs.List().Single() == closed &&
+                    row.UnknownOutcomeClosure == receipt && (row with { UnknownOutcomeClosure = null }) == evidence &&
+                    projection.Observability.ActiveCount == 0 && projection.Observability.FailedCount == 1 &&
+                    projection.Idempotency.TrackedKeys == 1 && lane.Jobs.ExportBackup().EnqueueCount == 1 &&
+                    lane.Store.Dispatches == 0 && syntheticCharges == 1 &&
+                    JsonSerializer.Serialize(lane.Assets.ExportBackup()) == assetsBefore,
+                    "Closure, age, replay and two restores must preserve identity/evidence and prevent a duplicate charge.");
+                await ExpectConflictAsync(() => lane.Jobs.EnqueueAsync(Request() with { Payload = "different" }));
+            }
+
+            // Local closure cannot replace completion evidence or original bytes.
+            ExpectRecoveryRejected(lane, () => lane.Jobs.ReconcileRestoredCompletion(first.JobId, Request().OwnerId, completion));
+            lane.Assets.RestoreBackup(completion.Assets);
+            var recovered = lane.Jobs.ReconcileRestoredCompletion(first.JobId, Request().OwnerId, completion);
+            Check(recovered.State == MediaRenderJobState.Expired && recovered.AssetId == first.AssetId &&
+                recovered.CompletedAtUtc == first.CompletedAtUtc && recovered.AssetUrl is null &&
+                lane.Jobs.ExportBackup().Jobs.Single().UnknownOutcomeClosure == receipt &&
+                syntheticCharges == 1 && lane.Store.Dispatches == 0,
+                "Later authoritative recovery must retain closure history and original expiry without charging again.");
+        }
+    }
+
+    private static async Task UnknownOutcomeClosureRejectsMismatchesAsync()
+    {
+        var clock = new Clock();
+        var original = new Lane(clock);
+        var first = await SucceedAsync(original);
+        var completion = Backup(original);
+        ExpectRecoveryRejected(original, () => original.Jobs.CloseRestoredUnknownOutcome(first.JobId, Request().OwnerId, "operator", "reason"));
+        var lane = Restore(Unfinished(completion, MediaRenderJobState.Queued, false), clock);
+        foreach (var owner in new string?[] { null, "SYNTHETIC-OWNER", "another-owner" })
+            ExpectRecoveryRejected(lane, () => lane.Jobs.CloseRestoredUnknownOutcome(first.JobId, owner, "operator", "reason"));
+        foreach (var id in new[] { "missing-job", first.JobId.ToUpperInvariant() })
+            ExpectRecoveryRejected(lane, () => lane.Jobs.CloseRestoredUnknownOutcome(id, Request().OwnerId, "operator", "reason"));
+        foreach (var (operatorReference, reason) in new[]
+        {
+            (" ", "reason"), ("operator", " "), (new string('x', 129), "reason"), ("operator", new string('x', 513))
+        })
+            ExpectRecoveryRejected(lane, () => lane.Jobs.CloseRestoredUnknownOutcome(first.JobId, Request().OwnerId, operatorReference, reason));
+        lane.Jobs.CloseRestoredUnknownOutcome(first.JobId, Request().OwnerId, "operator", "reason");
+        var closed = lane.Jobs.ExportBackup();
+        var originalJob = closed.Jobs.Single();
+        var receipt = originalJob.UnknownOutcomeClosure!;
+        foreach (var invalid in new[]
+        {
+            receipt with { JobId = "other" }, receipt with { OwnerId = "other" },
+            receipt with { DeduplicationKey = "other" }, receipt with { RequestFingerprint = "other" },
+            receipt with { OperatorReference = "" }, receipt with { Reason = " " }, receipt with { ClosedAtUtc = default }
+        })
+        {
+            ExpectRecoveryRejected(lane, () => lane.Jobs.RestoreBackup(closed with
+                { Jobs = new[] { originalJob with { UnknownOutcomeClosure = invalid } } }));
+        }
+        ExpectRecoveryRejected(lane, () => lane.Jobs.CloseRestoredUnknownOutcome(first.JobId, Request().OwnerId, "another-operator", "reason"));
+        ExpectRecoveryRejected(lane, () => lane.Jobs.CloseRestoredUnknownOutcome(first.JobId, Request().OwnerId, "operator", "replacement-reason"));
+        foreach (var state in new[] { MediaRenderJobState.Succeeded, MediaRenderJobState.Failed, MediaRenderJobState.Expired })
+        {
+            lane = Restore(completion with { Jobs = completion.Jobs with
+                { Jobs = completion.Jobs.Jobs.Select(job => job with { State = state }).ToArray() } }, clock);
+            ExpectRecoveryRejected(lane, () => lane.Jobs.CloseRestoredUnknownOutcome(first.JobId, Request().OwnerId, "operator", "reason"));
+        }
+    }
+
     private static async Task CompletionRecoveryRejectsMismatchesAsync()
     {
         var clock = new Clock();
@@ -278,6 +382,7 @@ internal static class RestoreReconciliationRegression
         var completion = Backup(original);
         ExpectRecoveryRejected(original, () => original.Jobs.ReconcileRestoredCompletion(first.JobId, Request().OwnerId, completion));
         var lane = Restore(Unfinished(completion, MediaRenderJobState.Running, false), clock);
+        lane.Jobs.CloseRestoredUnknownOutcome(first.JobId, Request().OwnerId, "operator", "No completion evidence yet.");
         lane.Assets.RestoreBackup(completion.Assets);
         ExpectRecoveryRejected(lane, () => lane.Jobs.ReconcileRestoredCompletion(first.JobId, "SYNTHETIC-OWNER", completion));
         ExpectRecoveryRejected(lane, () => lane.Jobs.ReconcileRestoredCompletion(first.JobId, null, completion));
@@ -345,6 +450,7 @@ internal static class RestoreReconciliationRegression
             var first = await SucceedAsync(original, request);
             var completion = Backup(original);
             var lane = Restore(Unfinished(completion, MediaRenderJobState.Running, null), clock);
+            lane.Jobs.CloseRestoredUnknownOutcome(first.JobId, request.OwnerId, "operator", "No completion evidence yet.");
             lane.Assets.RestoreBackup(completion.Assets);
             if (lifecycle == "approve") await lane.Assets.ApplyLifecycleAsync(first.AssetId!, new(ApprovalState: AssetApprovalState.Approved));
             if (lifecycle == "reject") await lane.Assets.ApplyLifecycleAsync(first.AssetId!, new(ApprovalState: AssetApprovalState.Rejected));
@@ -434,9 +540,9 @@ internal static class RestoreReconciliationRegression
     private static MediaFactoryRuntimeBackupPackage Backup(Lane lane) =>
         JsonSerializer.Deserialize<MediaFactoryRuntimeBackupPackage>(JsonSerializer.Serialize(
             MediaFactoryRuntimeBackup.Export(lane.Store, lane.Jobs)))!;
-    private static Lane Restore(MediaFactoryRuntimeBackupPackage backup, Clock clock)
+    private static Lane Restore(MediaFactoryRuntimeBackupPackage backup, Clock clock, Action? onDispatch = null)
     {
-        var lane = new Lane(clock);
+        var lane = new Lane(clock, onDispatch);
         MediaFactoryRuntimeBackup.Restore(lane.Store, lane.Jobs, backup);
         return lane;
     }
@@ -461,20 +567,21 @@ internal static class RestoreReconciliationRegression
         public AssetLifecycleService Assets { get; }
         public CountingAssets Store { get; }
         public MediaRenderJobService Jobs { get; }
-        public Lane(Clock clock)
+        public Lane(Clock clock, Action? onDispatch = null)
         {
             Assets = new AssetLifecycleService(clock);
-            Store = new CountingAssets(Assets);
+            Store = new CountingAssets(Assets, onDispatch);
             Jobs = new MediaRenderJobService(Store, clock);
         }
     }
-    private sealed class CountingAssets(AssetLifecycleService inner) : IAssetLifecycleService
+    private sealed class CountingAssets(AssetLifecycleService inner, Action? onDispatch = null) : IAssetLifecycleService
     {
         public int Dispatches { get; private set; }
         public Task<AssetRenderResult> StoreAsync(string category, string content, string? source = null,
             AssetLifecyclePolicy? policy = null, CancellationToken cancellationToken = default)
         {
             Dispatches++;
+            onDispatch?.Invoke();
             return inner.StoreAsync(category, content, source, policy, cancellationToken);
         }
         public AssetCatalogItem? Resolve(string assetId) => inner.Resolve(assetId);
